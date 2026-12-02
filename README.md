@@ -84,5 +84,5 @@ release-notes/     GitHub Release 说明
 
 ## 许可
 
-本项目使用 WTFPL 许可证。第三方组件许可见
+本项目使用 MIT 许可证。第三方组件许可见
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
