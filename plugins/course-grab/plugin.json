@@ -1,7 +1,7 @@
 {
   "id": "course-grab",
   "name": "教务抢课",
-  "version": "1.9.0",
+  "version": "1.9.2",
   "description": "按学年学期读取一体化教务平台中当前账号所属专业的课程列表，保留课程与班级筛选、轮询余量和自动提交能力。",
   "repository": "https://github.com/bntool/CrowKit",
   "host": {
@@ -63,3 +63,5 @@
     }
   ]
 }
+
+

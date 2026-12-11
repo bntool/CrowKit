@@ -253,6 +253,15 @@
     ];
   }
 
+  function displayTimeText(value) {
+    var text = String(value || "").replace(/不排时间/g, "").trim();
+    if (!text) return "";
+    if (/^\d+(?:[-,，~]\d+)?$/.test(text)) {
+      return "第" + text + "周";
+    }
+    return text;
+  }
+
   function normalizeCourseCache(data) {
     if (!data) return data;
     if (data.courses && !Array.isArray(data.courses)) return data;
@@ -561,7 +570,7 @@
           return compactSchedule(row)[0];
         })), "、") || "教师未注明",
         time: summaryOfThree(schedules.map(function (row) {
-          return compactSchedule(row)[1];
+          return displayTimeText(compactSchedule(row)[1]);
         }), "；") || "时间未注明",
         alternatives: details.map(function (detail, index) {
           return {
@@ -894,7 +903,7 @@
 
   function meetingSlots(schedule) {
     var text = String(compactSchedule(schedule)[1] || "");
-    var dayMatch = text.match(/周([一二三四五六日天])/);
+    var dayMatch = text.match(/周?([一二三四五六日天])/);
     if (!dayMatch) return [];
     var day = DAY_VALUES[dayMatch[1]];
     var slots = [], match;
@@ -979,12 +988,26 @@
     }
     schedules.forEach(function (row) {
       var parts = compactSchedule(row);
+      var timeText = displayTimeText(parts[1]);
+      var locationText = String(parts[2] || "").trim();
+      if (locationText === "none") {
+        timeText = timeText || "时间未注明";
+        if (timeText !== "时间未注明" && !/^第/.test(timeText)) {
+          timeText = "第" + timeText + "周";
+        }
+        locationText = "无确定时间地点";
+      } else {
+        timeText = timeText || "时间未注明";
+        locationText = locationText
+          .replace(/\s*[\(\（]\d+[\)\）]\s*$/, "")
+          .trim() || "地点未注明";
+      }
       var line = document.createElement("div");
       line.className = "cg-subcourse-row";
       [
         ["任课教师", parts[0] || "教师未注明"],
-        ["上课时间", parts[1] || "时间未注明"],
-        ["上课地点", parts[2] || "地点未注明"]
+        ["上课时间", timeText],
+        ["上课地点", locationText]
       ].forEach(function (field) {
         var cell = document.createElement("span");
         cell.dataset.label = field[0];
@@ -1245,8 +1268,13 @@
     $("cg-page-prev").disabled = coursePage <= 1;
     $("cg-page-next").disabled = coursePage >= totalPages;
     $("cg-pagination").hidden = false;
-    $("cg-courses-meta").textContent = total + " 门课程 · "
-      + totalClasses + " 个班级";
+    var filteredClasses = entries.reduce(function (sum, entry) {
+      return sum + entry.classes.length;
+    }, 0);
+    var filtering = !!(keyword || category || timeKeys.length);
+    $("cg-courses-meta").textContent = filtering
+      ? entries.length + " 门课程（筛选后） · " + filteredClasses + " 个班级"
+      : total + " 门课程 · " + totalClasses + " 个班级";
     $("cg-page-summary").textContent = entries.length + " / " + total
       + " 门课程 · 本页 " + pageEntries.length + " 门 · 缓存更新于 "
       + (cache.updated_at || "-")

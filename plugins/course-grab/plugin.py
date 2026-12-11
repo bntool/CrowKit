@@ -993,6 +993,44 @@ def _course_code_and_name(raw_name: str) -> tuple[str, str]:
     return code, name
 
 
+def _new_schedule_fields(weeks: str, time_text: str,
+                         location_text: str) -> tuple[str, str]:
+    """解析新版课程表的周次/节次/地点。
+
+    正常: weeks="1-16", time="一[10-12节]",
+          location="1-16周 一[10-12节] 邱季端体武馆-109(30)"
+          → time="1-16 一[10-12节]", location="邱季端体武馆-109"
+    特殊: location="3 不排时间 ()"
+          → time="3", location="none"（前端显示第3周、无确定时间地点）
+    """
+    weeks = str(weeks or "").strip()
+    time_text = str(time_text or "").strip()
+    raw_location = str(location_text or "").strip()
+    if (not time_text
+            or "不排时间" in time_text
+            or "不排时间" in raw_location):
+        return weeks, "none"
+
+    schedule_time = " ".join(
+        part for part in (weeks, time_text) if part).strip()
+    location = raw_location
+    if weeks and time_text:
+        prefix = re.compile(
+            r"^\s*" + re.escape(weeks) + r"\s*周?\s*"
+            + re.escape(time_text) + r"\s*", re.IGNORECASE)
+        location = prefix.sub("", location, count=1).strip()
+    if location == raw_location and raw_location:
+        # 兼容周次写法略有差异，但仍是“周次 + 星期[节次] + 地点”的情况。
+        location = re.sub(
+            r"^\s*[\d,\-~，]+\s*周?\s*[一二三四五六日天]\s*"
+            r"\[[^\]]*\]\s*", "", location, count=1).strip()
+    location = re.sub(
+        r"\s*[\(\（]\s*\d+\s*[\)\）]\s*$", "", location).strip()
+    location = re.sub(
+        r"\s*\[\s*\d+\s*\]\s*$", "", location).strip()
+    return schedule_time, location
+
+
 def _records_from_virtual_rows(rows: list[dict]) -> list[dict]:
     records: list[dict] = []
     last_code = ""
@@ -1022,10 +1060,12 @@ def _records_from_virtual_rows(rows: list[dict]) -> list[dict]:
 
         weeks = str(row.get("zc") or "").strip()
         time_text = str(row.get("jc") or "").strip()
+        schedule_time, location = _new_schedule_fields(
+            weeks, time_text, str(row.get("skdd") or "").strip())
         schedule = {
             "teacher": str(row.get("jsxm") or "").strip(),
-            "time": " ".join(part for part in (weeks, time_text) if part),
-            "location": str(row.get("skdd") or "").strip(),
+            "time": schedule_time,
+            "location": location,
         }
         if not name:
             if any(schedule.values()):

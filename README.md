@@ -1,5 +1,9 @@
 # CrowKit｜小鸦工具箱
-![](icon.png)
+
+![CrowKit｜小鸦工具箱](./icon.png#gh-light-mode-only)
+
+![CrowKit｜小鸦工具箱](./icon-dark.png#gh-dark-mode-only)
+
 CrowKit 是面向校园学习与网络场景的 Windows 11 桌面工具箱。安装程序内置
 Python 运行时和官方插件，无需单独配置 Python 环境。
 
