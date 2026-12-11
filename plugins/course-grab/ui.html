@@ -12,6 +12,20 @@
       <label class="crowkit-hint"><input type="checkbox" id="cg-headless" checked> 无头运行浏览器</label>
     </div>
   </div>
+  <!-- 学期参数: 自动生成课程安排明细 URL -->
+  <div class="crowkit-row">
+    <div class="crowkit-field">
+      <label>学年（起始年）</label>
+      <input type="number" id="cg-year" min="2000" max="2100" step="1" value="2026">
+    </div>
+    <div class="crowkit-field">
+      <label>学期</label>
+      <select id="cg-term">
+        <option value="0">第一学期</option>
+        <option value="1">第二学期</option>
+      </select>
+    </div>
+  </div>
   <!-- 专业选择: 与教务系统"课程安排明细"一致的级联筛选 -->
   <div class="crowkit-row">
     <div class="crowkit-field">
@@ -31,6 +45,7 @@
       <select id="cg-major" disabled><option value="">请选择</option></select>
     </div>
   </div>
+  <div class="crowkit-hint">登录后系统会自动确定年级、院系与专业；这里的专业选择与账号管理中的信息一致，用于定位本地课程缓存。</div>
   <div class="crowkit-row cg-load-action-row">
     <button class="crowkit-btn crowkit-primary" id="cg-load" disabled>开始专业课程抓取</button>
     <span class="crowkit-hint cg-load-guidance" id="cg-load-guidance" hidden>
@@ -1299,6 +1314,9 @@
       }
     });
     return {
+      academic_year: Math.min(
+        2100, Math.max(2000, Math.round(Number($("cg-year").value) || 2026))),
+      semester: $("cg-term").value === "0" ? "0" : "1",
       poll_interval: Math.min(
         60, Math.max(2, Number($("cg-poll").value) || 3)),
       headless: $("cg-headless").checked,
@@ -1415,7 +1433,7 @@
     var done = Number(prog.done) || 0, total = Number(prog.total);
     var pct = Math.min(100, Math.round(done / total * 100));
     $("cg-courses-bar").style.width = pct + "%";
-    var txt = "已读取 " + done + "/" + total + " 页(" + pct + "%)";
+    var txt = "已读取 " + done + "/" + total + " 项(" + pct + "%)";
     if (prog.eta_seconds != null) txt += " · 预计剩余 " + fmtEta(prog.eta_seconds);
     $("cg-courses-progress-text").textContent = txt;
     row.hidden = false;
@@ -1522,6 +1540,10 @@
   // ---------------- 初始化 ----------------
   (async function init() {
     var cfg = await Z.getConfig();
+    $("cg-year").value = cfg.academic_year != null
+      ? Math.min(2100, Math.max(2000, Math.round(Number(cfg.academic_year) || 2026)))
+      : 2026;
+    $("cg-term").value = String(cfg.semester) === "0" ? "0" : "1";
     $("cg-poll").value = cfg.poll_interval != null
       ? Math.min(60, Math.max(2, Number(cfg.poll_interval) || 3)) : 3;
     $("cg-headless").checked = cfg.headless !== false;
