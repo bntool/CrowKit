@@ -29,13 +29,14 @@ import re
 import sys
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(ROOT))
 
 from _sdk.sdk import (  # noqa: E402
-    PluginContext, make_driver, find_strict, sleepran,
+    PluginContext, make_driver, find, find_strict, sleepran,
 )
 from app.core.paths import PLUGIN_DATA_DIR  # noqa: E402
 from selenium.common.exceptions import (  # noqa: E402
@@ -46,6 +47,22 @@ from selenium.webdriver.common.keys import Keys  # noqa: E402
 from selenium.webdriver.support.ui import Select, WebDriverWait  # noqa: E402
 
 LOGIN_URL = "http://" + "zy" + "fw.bnu.edu.cn/"
+NEW_COURSE_HOME = "https://ss.bnu.edu.cn/www/dd/home/index/zy_xskb"
+NEW_COURSE_MENU_ID = "50"
+NEW_COURSE_IFRAME_XPATH = '//iframe[contains(@src,"jwglpc#/kbkc")]'
+NEW_LOADING_XPATH = (
+    '//*[@id="app"]/div/div/div/main/article/div[1]/div/div[5]')
+NEW_HEADER_TABLE_XPATH = (
+    '//*[@id="app"]/div/div/div/main/article/div[1]/div/div[2]/table')
+NEW_CONTENT_TABLE_XPATH = (
+    '//*[@id="app"]/div/div/div/main/article/div[1]/div/div[3]/div/div/table')
+NEW_FILTER_INPUT_CSS = "div.el-select input"
+CAS_ERROR_MARKERS = (
+    "用户名或密码错误",
+    "账号或密码错误",
+    "密码错误",
+    "用户不存在",
+)
 
 # 课程安排明细入口: frmDesk 内可点击的是 module1974 内的 title1974 元素
 # (module1974 本身不可点击); 点击后出现 sel_specialty / kkdw_range_all / frmReport
@@ -56,8 +73,8 @@ REPORT_FRAME_XPATH = '//*[@id="frmReport"]'
 DESK_FRAME_XPATH = '//*[@id="frmDesk"]'
 COURSE_TASK_STEPS = [
     {"key": "login", "label": "登录教务系统"},
-    {"key": "query", "label": "检索专业课程"},
-    {"key": "pages", "label": "读取课程分页"},
+    {"key": "query", "label": "加载课程列表"},
+    {"key": "pages", "label": "解析课程"},
     {"key": "save", "label": "保存课程缓存"},
 ]
 
@@ -85,6 +102,8 @@ COURSE_HEADERS = {
 }
 CODE_PREFIX_RE = re.compile(
     r"^\s*\[\s*([A-Za-z]{1,10}\d{3,12})\s*\]\s*", re.IGNORECASE)
+CODE_SUFFIX_RE = re.compile(
+    r"\s*\[\s*([A-Za-z]{1,10}\d{3,12})\s*\]\s*$", re.IGNORECASE)
 
 # 选项过滤: 站点"请选择"占位项实际是空标签 <option value=""></option>(首项且默认),
 # 空 value/空文本已在 _read_options 中过滤; 这里再兜底过滤个别带文字的占位项
@@ -369,6 +388,9 @@ def _course_record(texts: list[str], indexes: dict[str, int]) -> dict | None:
         return None
     code = (match.group(1) if match.re is CODE_PREFIX_RE else match.group(0)).upper()
     name = CODE_PREFIX_RE.sub("", raw_name, count=1).strip()
+    suffix = CODE_SUFFIX_RE.search(name)
+    if suffix and suffix.group(1).upper() == code:
+        name = CODE_SUFFIX_RE.sub("", name, count=1).strip()
     return {
         "code": code,
         "name": name or raw_name,
@@ -656,19 +678,399 @@ def _norm_specialty(sp: dict) -> dict:
     return vals
 
 
-def run_specialty_courses(ctx, specialty: dict | None = None) -> None:
-    """选定专业后勾选"全部开课范围", 翻页读取该专业全部课程并按专业缓存。
+def _new_course_url(year: str, semester: str) -> str:
+    return (
+        f"{NEW_COURSE_HOME}?ff=xn%2Cxqm&fv={year}%2C{semester}"
+        f"&id={NEW_COURSE_MENU_ID}"
+    )
 
-    specialty 为空时读配置项(配置界面保存的 {v,t} 对象或纯值均可)。
 
-    产出 courses/<key>.json(与 app/core/course_cache.courses_file 同路径):
-    {"updated_at", "specialty": {level/grade/dept/major: {"v","t"}},
-     "total_pages", "courses": read_course_table 的返回}
-    """
-    vals = _norm_specialty(specialty if specialty is not None else ctx.cfg("specialty"))
-    if not all(vals.values()):
-        ctx.log("specialty 配置不完整(需要 level/grade/dept/major), 退出")
+def _page_text(browser) -> str:
+    try:
+        return browser.find_element(By.TAG_NAME, "body").text or ""
+    except WebDriverException:
+        return ""
+
+
+def _login_new_course(ctx, browser, url: str) -> None:
+    try:
+        browser.get(url)
+    except WebDriverException:
+        pass
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if "cas.bnu.edu.cn" in browser.current_url:
+            break
+        if browser.find_elements(By.XPATH, NEW_COURSE_IFRAME_XPATH):
+            return
+        time.sleep(0.2)
+    if "cas.bnu.edu.cn" not in browser.current_url:
         return
+
+    ctx.log("正在登录北师大统一身份认证…")
+    user = find(
+        browser,
+        '//input[contains(@placeholder,"学工号") '
+        'or contains(@placeholder,"学号") '
+        'or contains(@placeholder,"用户名")]',
+        timeout=15,
+    )
+    password = find(
+        browser,
+        '//input[@type="password" and contains(@placeholder,"密码")]',
+        timeout=10,
+    )
+    if user is None or password is None:
+        raise RuntimeError("统一身份认证页面未找到账号或密码输入框")
+    user.clear()
+    user.send_keys(ctx.username)
+    password.clear()
+    password.send_keys(ctx.password)
+
+    clicked = False
+    for element in browser.find_elements(
+            By.XPATH,
+            '//a[contains(@class,"login-btn") and '
+            'normalize-space(.)="登录"]'):
+        try:
+            if element.is_displayed():
+                browser.execute_script("arguments[0].click()", element)
+                clicked = True
+                break
+        except (StaleElementReferenceException, WebDriverException):
+            continue
+    if not clicked:
+        password.send_keys(Keys.RETURN)
+
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        text = _page_text(browser)
+        for marker in CAS_ERROR_MARKERS:
+            if marker in text:
+                raise RuntimeError(f"统一身份认证失败: {marker}")
+        if ("cas.bnu.edu.cn" not in browser.current_url
+                and "ss.bnu.edu.cn" in browser.current_url):
+            return
+        time.sleep(0.3)
+    raise RuntimeError("统一身份认证登录超时")
+
+
+def _wait_new_course_ready(browser, timeout: float = 60.0) -> None:
+    iframe = find_strict(browser, NEW_COURSE_IFRAME_XPATH, timeout=30)
+    browser.switch_to.frame(iframe)
+    find_strict(browser, '//*[@id="app"]', timeout=20)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        loading = browser.find_elements(By.XPATH, NEW_LOADING_XPATH)
+        header = browser.find_elements(By.XPATH, NEW_HEADER_TABLE_XPATH)
+        content = browser.find_elements(By.XPATH, NEW_CONTENT_TABLE_XPATH)
+        rows = (
+            content[0].find_elements(By.XPATH, ".//tbody/tr")
+            if content else []
+        )
+        if header and rows:
+            if not loading:
+                time.sleep(0.2)
+                return
+            style = (loading[0].get_attribute("style") or "")
+            style = style.replace(" ", "").lower()
+            display = loading[0].value_of_css_property("display")
+            if "display:none" in style or display == "none":
+                time.sleep(0.2)
+                return
+        time.sleep(0.25)
+    raise RuntimeError("课程列表加载超时(加载动画未结束)")
+
+
+def _new_filter_values(browser) -> list[str]:
+    values: list[str] = []
+    for element in browser.find_elements(By.CSS_SELECTOR, NEW_FILTER_INPUT_CSS):
+        try:
+            if element.is_displayed():
+                values.append(
+                    (element.get_attribute("value") or "").strip())
+        except (StaleElementReferenceException, WebDriverException):
+            continue
+    return values
+
+
+def _new_specialty(ctx, specialty, filter_values: list[str]) -> tuple[dict, dict]:
+    raw_sp = specialty if isinstance(specialty, dict) else (
+        ctx.cfg("specialty") or {})
+    if not isinstance(raw_sp, dict):
+        raw_sp = {}
+    account = ctx.cfg("account", {})
+    if not isinstance(account, dict):
+        account = {}
+
+    def text(value) -> str:
+        if isinstance(value, dict):
+            return str(value.get("t") or value.get("v") or "").strip()
+        return str(value or "").strip()
+
+    def value(value) -> str:
+        if isinstance(value, dict):
+            return str(value.get("v") or "").strip()
+        return str(value or "").strip()
+
+    def at(index: int) -> str:
+        return filter_values[index] if len(filter_values) > index else ""
+
+    level_text = at(2)
+    grade_text = at(3)
+    dept_text = at(4)
+    major_text = at(5)
+    major_match = re.search(r"\[\s*([A-Za-z0-9]+)\s*\]", major_text)
+    major_code = major_match.group(1) if major_match else ""
+    passed = _norm_specialty(raw_sp)
+    vals = {
+        "level": str(
+            account.get("education_level") or passed["level"]
+            or level_text).strip(),
+        "grade": str(
+            account.get("grade") or passed["grade"]
+            or grade_text).strip(),
+        "dept": str(
+            account.get("department") or passed["dept"]
+            or dept_text).strip(),
+        "major": str(
+            account.get("major") or major_code or passed["major"]
+            or major_text).strip(),
+    }
+    specialty_text = {
+        "level": {
+            "v": vals["level"],
+            "t": level_text or text(raw_sp.get("level")) or vals["level"],
+        },
+        "grade": {
+            "v": vals["grade"],
+            "t": grade_text or text(raw_sp.get("grade")) or vals["grade"],
+        },
+        "dept": {
+            "v": vals["dept"],
+            "t": dept_text or text(raw_sp.get("dept")) or vals["dept"],
+        },
+        "major": {
+            "v": vals["major"],
+            "t": major_text or text(raw_sp.get("major")) or vals["major"],
+        },
+    }
+    return vals, specialty_text
+
+
+def _read_new_course_table(browser) -> tuple[list[dict], int, int]:
+    """读取一体化教务平台课程表; 全部课程在同一张表内, 不分页。"""
+    header_table = find_strict(browser, NEW_HEADER_TABLE_XPATH)
+    header_cells = header_table.find_elements(By.XPATH, ".//tr[1]/*")
+    header_indexes: dict[str, int] = {}
+    for index, cell in enumerate(header_cells):
+        label = _normalize_header(cell.text)
+        if not label or not cell.is_displayed():
+            continue
+        for header, field in COURSE_HEADERS.items():
+            if label == _normalize_header(header):
+                header_indexes[field] = index
+                break
+    if len(header_indexes) != len(COURSE_HEADERS):
+        raise RuntimeError("课程表表头结构异常")
+
+    content = find_strict(browser, NEW_CONTENT_TABLE_XPATH)
+    rows = content.find_elements(By.XPATH, ".//tbody/tr")
+    if not rows:
+        rows = content.find_elements(By.TAG_NAME, "tr")
+    if not rows:
+        raise RuntimeError("课程表内容为空")
+
+    max_index = max(header_indexes.values())
+    records: list[dict] = []
+    for row in rows:
+        cells = row.find_elements(By.TAG_NAME, "td")
+        texts = [cell.text.strip() for cell in cells]
+        if len(texts) <= max_index:
+            continue
+        record = _course_record(texts, header_indexes)
+        if record:
+            records.append(record)
+    return records, 1, 1
+
+
+VIRTUAL_COURSE_FIELDS = (
+    "kcmc", "xf", "kclbmc", "skbjdm", "skbh",
+    "xkrssx", "syrs", "zc", "jc", "jsxm", "skdd",
+)
+
+
+def _read_virtual_course_rows(browser) -> list[dict] | None:
+    """直接读取虚拟表格组件中的完整 listData, 不依赖滚动渲染。
+
+    虚拟滚动只渲染可见行, 但组件 $data.listData 已包含完整数据。
+    使用 encodeURIComponent 返回纯 ASCII 字符串, 避免中文/控制字符在
+    WebDriver 返回结果时触发序列化问题。
+    """
+    total = browser.execute_script(
+        "const v=document.querySelector('.el-table-virtual-scroll');"
+        "if(!v||!v.__vue__) return -1;"
+        "const d=v.__vue__.$data.listData;"
+        "return Array.isArray(d)?d.length:-1;"
+    )
+    if not isinstance(total, int) or total <= 0:
+        return None
+
+    fields = list(VIRTUAL_COURSE_FIELDS)
+    fields_json = json.dumps(fields)
+    rows: list[dict] = []
+    chunk = 50
+
+    def read_chunk(start: int, end: int) -> list[list[str]] | None:
+        script = (
+            "const v=document.querySelector('.el-table-virtual-scroll');"
+            "if(!v||!v.__vue__) return '';"
+            "const list=v.__vue__.$data.listData||[];"
+            f"const fields={fields_json};"
+            f"const rows=list.slice({start},{end}).map(y=>fields.map(k=>{{"
+            "let value=(y&&y[k]);"
+            "if(value===undefined||value===null) value='';"
+            "return String(value)"
+            ".replace(/[\\uD800-\\uDFFF]/g,'?')"
+            ".replace(/[\\u0000-\\u001f\\u007f]/g,' ')"
+            ".slice(0,1000);"
+            "}));"
+            "return encodeURIComponent(JSON.stringify(rows));"
+        )
+        raw = browser.execute_script(script)
+        if not isinstance(raw, str):
+            if end - start <= 1:
+                return None
+            middle = (start + end) // 2
+            left = read_chunk(start, middle)
+            right = read_chunk(middle, end)
+            if left is None or right is None:
+                return None
+            return left + right
+        try:
+            decoded = unquote(raw)
+            data = json.loads(decoded)
+        except (ValueError, TypeError):
+            if end - start <= 1:
+                return None
+            middle = (start + end) // 2
+            left = read_chunk(start, middle)
+            right = read_chunk(middle, end)
+            if left is None or right is None:
+                return None
+            return left + right
+        if not isinstance(data, list):
+            return None
+        return data
+
+    for start in range(0, total, chunk):
+        end = min(start + chunk, total)
+        chunk_rows = read_chunk(start, end)
+        if chunk_rows is None:
+            return None
+        for values in chunk_rows:
+            if not isinstance(values, list):
+                continue
+            rows.append({
+                field: (values[index] if index < len(values) else "")
+                for index, field in enumerate(fields)
+            })
+    return rows
+
+def _course_code_and_name(raw_name: str) -> tuple[str, str]:
+    suffix = CODE_SUFFIX_RE.search(raw_name or "")
+    prefix = CODE_PREFIX_RE.match(raw_name or "")
+    if suffix:
+        code = suffix.group(1).upper()
+    elif prefix:
+        code = prefix.group(1).upper()
+    else:
+        match = CODE_RE.search(raw_name or "")
+        code = match.group(0).upper() if match else ""
+    name = CODE_PREFIX_RE.sub("", raw_name or "", count=1).strip()
+    if suffix and suffix.group(1).upper() == code:
+        name = CODE_SUFFIX_RE.sub("", name, count=1).strip()
+    return code, name
+
+
+def _records_from_virtual_rows(rows: list[dict]) -> list[dict]:
+    records: list[dict] = []
+    last_code = ""
+    last_name = ""
+    last_class = ""
+    for row in rows:
+        raw_name = str(row.get("kcmc") or "").strip()
+        class_num = str(row.get("skbjdm") or "").strip()
+        class_short = str(row.get("skbh") or "").strip()
+        if not class_num:
+            class_num = (
+                f"{last_code}-{class_short}" if last_code and class_short
+                else class_short
+            )
+        code, name = _course_code_and_name(raw_name)
+        if code:
+            last_code = code
+        if name:
+            last_name = name
+        elif last_name:
+            name = last_name
+            code = code or last_code
+        elif not code and class_num:
+            code = class_num.split("-")[0].upper()
+        if class_num:
+            last_class = class_num
+
+        weeks = str(row.get("zc") or "").strip()
+        time_text = str(row.get("jc") or "").strip()
+        schedule = {
+            "teacher": str(row.get("jsxm") or "").strip(),
+            "time": " ".join(part for part in (weeks, time_text) if part),
+            "location": str(row.get("skdd") or "").strip(),
+        }
+        if not name:
+            if any(schedule.values()):
+                records.append({"orphan": True, "schedule": [schedule]})
+            continue
+        records.append({
+            "code": code,
+            "name": name,
+            "credits": str(row.get("xf") or "").strip(),
+            "category": str(row.get("kclbmc") or "").strip(),
+            "class_num": class_num or last_class,
+            "available": str(row.get("syrs") or "").strip(),
+            "limit": str(row.get("xkrssx") or "").strip(),
+            "schedule": [schedule],
+        })
+    return records
+
+
+def _dedupe_course_schedules(courses: dict[str, list]) -> None:
+    for course in courses.values():
+        for class_row in course[3]:
+            seen = set()
+            unique = []
+            for schedule in class_row[2]:
+                key = tuple(schedule)
+                if key in seen:
+                    continue
+                seen.add(key)
+                unique.append(schedule)
+            class_row[2] = unique
+
+
+def run_specialty_courses(ctx, specialty: dict | None = None) -> None:
+    """按配置的学年与学期登录一体化教务平台, 读取当前账号所属专业课程。
+
+    URL 参数 fv={学年},{学期}, 0 表示第一学期, 1 表示第二学期。
+    页面会自动确定培养层次、年级、院系与专业, 不依赖旧版专业下拉。
+    课程列表不分页, 全部行位于同一张内容表内。
+    """
+    year_raw = str(ctx.cfg("academic_year", "2026") or "2026").strip()
+    year_match = re.search(r"(\d{4})", year_raw)
+    year = year_match.group(1) if year_match else "2026"
+    semester = str(ctx.cfg("semester", "1") or "1").strip()
+    semester = "0" if semester == "0" else "1"
+    url = _new_course_url(year, semester)
 
     steps = [dict(step, status="pending") for step in COURSE_TASK_STEPS]
     steps[0]["status"] = "active"
@@ -676,108 +1078,76 @@ def run_specialty_courses(ctx, specialty: dict | None = None) -> None:
         stage="courses", done=0, total=0, steps=steps,
         overall_percent=0,
     )
-    browser = make_driver(ctx, headless=bool(ctx.cfg("headless", True)))
+    browser = make_driver(
+        ctx,
+        headless=bool(ctx.cfg("headless", True)),
+        page_load_strategy="eager",
+    )
     try:
         ctx.status("正在登录并打开课程安排明细…")
-        login(ctx, browser, desk_xpath=DESK_MENU_XPATH)
+        _login_new_course(ctx, browser, url)
         steps[0]["status"] = "done"
         steps[1]["status"] = "active"
         ctx.progress(
             stage="courses", done=0, total=0, steps=steps,
-            overall_percent=5,
+            overall_percent=10,
         )
-        level_sel, grade_sel, dept_sel, major_sel = _specialty_selects(browser)
-        # 三个独立下拉直接选中(无联动); 专业下拉依赖前三项组合, 等 0.2s 再选
-        _select(level_sel, vals["level"])
-        _select(grade_sel, vals["grade"])
-        _select(dept_sel, vals["dept"])
-        time.sleep(MAJOR_SLEEP)
-        _select(major_sel, vals["major"])
 
-        # 记录专业的显示文本。翻页时浏览器上下文会进入 frmReport，不能再用
-        # frmDesk 中的 Select 对象读取当前值。
-        def _sel_text(sel: Select) -> dict:
-            o = sel.first_selected_option
-            return {"v": (o.get_attribute("value") or "").strip(),
-                    "t": (o.text or "").strip()}
-
-        specialty_text = {
-            "level": _sel_text(level_sel),
-            "grade": _sel_text(grade_sel),
-            "dept": _sel_text(dept_sel),
-            "major": _sel_text(major_sel),
-        }
-
-        # 等选专业触发的查询全部结束: "加载中"提示在 frmReport 内,
-        # 需先进入该帧观察, 再回 frmDesk 勾选"全部开课范围"触发全量查询
-        browser.switch_to.frame(find_strict(browser, REPORT_FRAME_XPATH))
-        wait_quiet(browser)
-        browser.switch_to.parent_frame()
-        chk = find_strict(browser, ALL_RANGE_XPATH)
-        try:
-            if not chk.is_selected():
-                chk.click()
-        except Exception:
-            browser.execute_script("arguments[0].click();", chk)
-        ctx.status("正在检索所选专业的课程…")
-        query_button = find_strict(browser, '//*[@id="btnQry"]')
-        try:
-            query_button.click()
-        except WebDriverException:
-            browser.execute_script("arguments[0].click();", query_button)
-
-        browser.switch_to.frame(find_strict(browser, REPORT_FRAME_XPATH))
-        wait_query_done(browser, appear_timeout=3.0)
-        find_strict(browser, TOTAL_PAGE_XPATH)
+        _wait_new_course_ready(browser)
+        filter_values = _new_filter_values(browser)
+        vals, specialty_text = _new_specialty(
+            ctx, specialty, filter_values)
+        if not all(vals.values()):
+            raise RuntimeError(
+                "无法确定当前账号的培养层次/年级/院系/专业")
         steps[1]["status"] = "done"
         steps[2]["status"] = "active"
+        ctx.status("正在解析课程列表…")
         ctx.progress(
-            stage="courses", done=1, total=1, steps=steps,
-            overall_percent=15,
+            stage="courses", done=0, total=1, steps=steps,
+            overall_percent=45,
         )
 
-        records: list[dict] = []
-        total_pages = 1
-        while True:
-            page_courses, cur, total_pages = read_course_table(browser)
-            records.extend(page_courses)
-            ctx.progress(
-                stage="courses", done=cur, total=total_pages, steps=steps,
-                overall_percent=round(
-                    15 + 80 * (cur / max(1, total_pages)), 1),
-            )
-            ctx.status(f"已读取第 {cur}/{total_pages} 页, 累计 {len(records)} 条课程记录")
-            if cur >= total_pages:
-                break
-            find_strict(browser, NEXT_XPATH).click()
-            wait_query_done(browser)
-
+        virtual_rows = _read_virtual_course_rows(browser)
+        if virtual_rows:
+            ctx.log(f"从虚拟列表读取 {len(virtual_rows)} 条排课记录")
+            records = _records_from_virtual_rows(virtual_rows)
+        else:
+            ctx.log("虚拟列表不可用，回退读取当前渲染的课程表")
+            records, _current_page, _total_pages = _read_new_course_table(browser)
         courses = group_course_records(records)
         if not courses:
-            raise RuntimeError("检索完成但未读取到任何课程")
+            raise RuntimeError("课程列表已加载但未解析到课程")
+        _dedupe_course_schedules(courses)
 
-        data = {
-            "schema_version": 3,
-            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "specialty": specialty_text,
-            "total_pages": total_pages,
-            "courses": courses,
-        }
-        out = (Path(ctx.datadir) / "courses"
-               / f"{course_key(vals['level'], vals['grade'], vals['dept'], vals['major'])}.json")
         steps[2]["status"] = "done"
         steps[3]["status"] = "active"
         ctx.progress(
-            stage="courses", done=total_pages, total=total_pages,
-            steps=steps, overall_percent=95,
+            stage="courses", done=1, total=1, steps=steps,
+            overall_percent=85,
+        )
+        data = {
+            "schema_version": 3,
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "academic_year": year,
+            "semester": semester,
+            "term_label": filter_values[0] if filter_values else "",
+            "specialty": specialty_text,
+            "total_pages": 1,
+            "courses": courses,
+        }
+        out = (
+            Path(ctx.datadir) / "courses"
+            / f"{course_key(vals['level'], vals['grade'], vals['dept'], vals['major'])}.json"
         )
         _save_json_atomic(out, data)
         steps[3]["status"] = "done"
         ctx.progress(
-            stage="finish", done=total_pages, total=total_pages,
-            steps=steps, overall_percent=100, eta_s=0,
+            stage="finish", done=1, total=1, steps=steps,
+            overall_percent=100, eta_s=0,
         )
-        ctx.status(f"专业课程抓取完成: {len(courses)} 门课程, 已缓存", done=True)
+        ctx.status(
+            f"专业课程抓取完成: {len(courses)} 门课程, 已缓存", done=True)
     finally:
         browser.quit()
 
