@@ -6,10 +6,18 @@
   const El = ElementPlus;
   const Icons = ElementPlusIconsVue;
   // 简单任务不需要独立运行页，启动成功后仍留在配置页。
-  const PLUGINS_WITHOUT_RUN_TAB = new Set(["campus-network-auth"]);
+  const PLUGINS_WITHOUT_RUN_TAB = new Set([
+    "campus-network-auth",
+    "course-grab",
+  ]);
+  const PLUGINS_WITHOUT_CONFIG_HEADER = new Set(["course-grab"]);
 
   function pluginHasRunTab(pluginId) {
     return !PLUGINS_WITHOUT_RUN_TAB.has(pluginId);
+  }
+
+  function pluginHidesConfigHeader(pluginId) {
+    return PLUGINS_WITHOUT_CONFIG_HEADER.has(pluginId);
   }
 
   // ---------------- API 工具 ----------------
@@ -51,9 +59,6 @@
     promptedPluginUpdates: false,
     promptedAppUpdate: false,
     globalConfig: null,
-    specialtyCatalog: { levels: [] },
-    specialtyCatalogLoading: false,
-    specialtyCatalogError: "",
     appUpdate: null,
     appUpdatePrompt: false,
     wsConnected: false,
@@ -432,19 +437,6 @@
     state.globalConfig = data.config;
   }
 
-  async function loadSpecialtyCatalog() {
-    state.specialtyCatalogLoading = true;
-    state.specialtyCatalogError = "";
-    try {
-      state.specialtyCatalog = await api("/system/specialty-catalog");
-    } catch (e) {
-      state.specialtyCatalog = { levels: [] };
-      state.specialtyCatalogError = e.message;
-    } finally {
-      state.specialtyCatalogLoading = false;
-    }
-  }
-
   let detailRequest = 0;
 
   async function openDetail(id) {
@@ -547,7 +539,6 @@
         connectWS();
         await loadPlugins();
         await loadGlobal();
-        await loadSpecialtyCatalog();
         await loadCatalog(false);
         await loadAppUpdate(false);
         await loadEdgeStatus();
@@ -577,50 +568,6 @@
       function accountLabel(account) {
         if (!account) return "";
         return (account.nickname || "").trim() || account.username || "未命名账号";
-      }
-
-      function specialtyChildren(path) {
-        let nodes = (state.specialtyCatalog && state.specialtyCatalog.levels) || [];
-        for (const value of path) {
-          const hit = nodes.find((item) => String(item.v) === String(value || ""));
-          if (!hit) return [];
-          nodes = hit.grades || hit.depts || hit.majors || [];
-        }
-        return nodes;
-      }
-
-      function accountLevelOptions() {
-        return (state.specialtyCatalog && state.specialtyCatalog.levels) || [];
-      }
-
-      function accountGradeOptions(account) {
-        return account && account.education_level
-          ? specialtyChildren([account.education_level]) : [];
-      }
-
-      function accountDepartmentOptions(account) {
-        return account && account.grade
-          ? specialtyChildren([account.education_level, account.grade]) : [];
-      }
-
-      function accountMajorOptions(account) {
-        return account && account.department
-          ? specialtyChildren([
-            account.education_level, account.grade, account.department,
-          ]) : [];
-      }
-
-      function updateAccountSpecialty(account, field) {
-        if (field === "education_level") {
-          account.grade = "";
-          account.department = "";
-          account.major = "";
-        } else if (field === "grade") {
-          account.department = "";
-          account.major = "";
-        } else if (field === "department") {
-          account.major = "";
-        }
       }
 
       function selectedAccountId(pid) {
@@ -749,10 +696,6 @@
           password: "",
           campus_password: "",
           nickname: "",
-          education_level: "",
-          grade: "",
-          department: "",
-          major: "",
         });
       }
 
@@ -1050,10 +993,11 @@
                   { key: "save", label: "保存课程缓存", status: "pending" },
                 ]
               : [
-                  { key: "config", label: "读取课程配置", status: "pending" },
-                  { key: "login", label: "登录教务系统", status: "pending" },
-                  { key: "poll", label: "轮询课程余量", status: "pending" },
-                  { key: "submit", label: "提交选课", status: "pending" },
+                  { key: "config", label: "读取收藏配置", status: "pending" },
+                  { key: "login", label: "获取登录 Cookie", status: "pending" },
+                  { key: "batch", label: "读取选课批次", status: "pending" },
+                  { key: "favorites", label: "同步收藏课程", status: "pending" },
+                  { key: "verify", label: "校验收藏顺序", status: "pending" },
                 ];
         }
         if (pid === "campus-network-auth") {
@@ -1110,8 +1054,6 @@
           activeIndex = total > 0 && count >= total ? 2 : 1;
         } else if (pid === "course-grab" && info.stage === "courses") {
           activeIndex = total > 0 && count >= total ? 3 : 2;
-        } else if (pid === "course-grab" && info.round) {
-          activeIndex = 2;
         } else if (pid === "campus-network-auth" && info.total > 0) {
           activeIndex = count >= total ? 3 : 1;
         }
@@ -1373,6 +1315,7 @@
         workerTagType, fmtDur, fmtEta, fmtEtaClock, fmtBytes, fmtSpeed,
         startPlugin, stopPlugin, saveDetailConfig, saveGlobal,
         pluginHasRunTab,
+        pluginHidesConfigHeader,
         uninstallPlugin, triggerInstall, onZipChosen,
         installCatalogPlugin, updateAllPlugins, checkAppUpdate,
         downloadAppUpdate,
@@ -1380,8 +1323,6 @@
         addCourseRow, removeCourseRow, setThemeMode, refresh,
         loadEdgeStatus, updateEdgeDriver, checkEdgeDriver, openLogsFolder,
         accountLabel, selectedAccountId, changePluginAccount,
-        accountLevelOptions, accountGradeOptions, accountDepartmentOptions,
-        accountMajorOptions, updateAccountSpecialty,
         addAccount, removeAccount, Icons,
         closeError, openLogsForError, submitErrorFeedback,
       };
@@ -1672,15 +1613,7 @@
     <template v-if="state.page==='accounts' && state.globalConfig">
       <div class="page-header">
         <h1>账号管理</h1>
-        <p>统一保存北师大身份账号；每个插件可以独立选择使用哪个账号。</p>
       </div>
-      <el-alert
-        v-if="state.specialtyCatalogError"
-        :title="'专业目录加载失败：' + state.specialtyCatalogError"
-        type="warning"
-        :closable="false"
-        show-icon
-        style="margin-bottom:12px" />
       <div class="account-list">
         <div
           class="panel account-card"
@@ -1706,73 +1639,6 @@
             </el-form-item>
             <el-form-item label="昵称">
               <el-input v-model="account.nickname" placeholder="留空时显示学号" />
-            </el-form-item>
-            <el-form-item label="培养层次">
-              <el-select
-                v-model="account.education_level"
-                filterable
-                clearable
-                style="width:100%"
-                placeholder="请选择"
-                @change="updateAccountSpecialty(account, 'education_level')">
-                <el-option value="" label="请选择" />
-                <el-option
-                  v-for="item in accountLevelOptions()"
-                  :key="item.v"
-                  :value="item.v"
-                  :label="item.t" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="年级">
-              <el-select
-                v-model="account.grade"
-                filterable
-                clearable
-                style="width:100%"
-                placeholder="请选择"
-                :disabled="!account.education_level"
-                @change="updateAccountSpecialty(account, 'grade')">
-                <el-option value="" label="请选择" />
-                <el-option
-                  v-for="item in accountGradeOptions(account)"
-                  :key="item.v"
-                  :value="item.v"
-                  :label="item.t" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="院(系)/部">
-              <el-select
-                v-model="account.department"
-                filterable
-                clearable
-                style="width:100%"
-                placeholder="请选择"
-                :disabled="!account.grade"
-                @change="updateAccountSpecialty(account, 'department')">
-                <el-option value="" label="请选择" />
-                <el-option
-                  v-for="item in accountDepartmentOptions(account)"
-                  :key="item.v"
-                  :value="item.v"
-                  :label="item.t" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="专业">
-              <el-select
-                v-model="account.major"
-                filterable
-                clearable
-                style="width:100%"
-                placeholder="请选择"
-                :disabled="!account.department"
-                @change="updateAccountSpecialty(account, 'major')">
-                <el-option value="" label="请选择" />
-                <el-option
-                  v-for="item in accountMajorOptions(account)"
-                  :key="item.v"
-                  :value="item.v"
-                  :label="item.t" />
-              </el-select>
             </el-form-item>
           </el-form>
         </div>
@@ -2079,7 +1945,9 @@
         v-show="!pluginHasRunTab(detailPlugin.id) || state.detailTab==='config'"
         role="tabpanel">
         <div class="panel">
-          <h2><el-icon><setting /></el-icon> 插件配置</h2>
+          <h2 v-if="!pluginHidesConfigHeader(detailPlugin.id)">
+            <el-icon><setting /></el-icon> 插件配置
+          </h2>
           <!-- 自定义配置界面(插件 config_ui 提供; 不含 CSS, 风格由宿主 crowkit-* 类统一) -->
           <div v-if="state.uiHtml" id="plugin-ui"></div>
           <template v-else-if="state.detailConfig">

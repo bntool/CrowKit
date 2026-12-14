@@ -10,12 +10,51 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from .paths import PLUGIN_DATA_DIR
 
 GRAB_DIR = PLUGIN_DATA_DIR / "course-grab"
 CATALOG_FILE = GRAB_DIR / "majors.json"
+
+
+def normalize_term(year: object, semester: object) -> tuple[str, str]:
+    match = re.search(r"(\d{4})", str(year or ""))
+    year_text = match.group(1) if match else "2026"
+    semester_text = "0" if str(semester) == "0" else "1"
+    return year_text, semester_text
+
+
+def account_course_key(account_id: str, year: object, semester: object) -> str:
+    year_text, semester_text = normalize_term(year, semester)
+    raw = "|".join((str(account_id), year_text, semester_text))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def account_courses_file(
+    account_id: str, year: object, semester: object
+) -> Path:
+    return (
+        GRAB_DIR / "courses"
+        / f"account_{account_course_key(account_id, year, semester)}.json"
+    )
+
+
+def load_account_courses(
+    account_id: str, year: object, semester: object
+) -> dict | None:
+    try:
+        data = json.loads(
+            account_courses_file(account_id, year, semester)
+            .read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(
+            data.get("courses"), (list, dict)):
+        return None
+    return data
 
 
 def course_key(level: str, grade: str, dept: str, major: str) -> str:

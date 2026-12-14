@@ -1,11 +1,11 @@
 {
   "id": "course-grab",
   "name": "教务抢课",
-  "version": "1.9.2",
-  "description": "按学年学期读取一体化教务平台中当前账号所属专业的课程列表，保留课程与班级筛选、轮询余量和自动提交能力。",
+  "version": "2.0.3",
+  "description": "按账号同步教务系统收藏课程。",
   "repository": "https://github.com/bntool/CrowKit",
   "host": {
-    "min_version": "0.1.6"
+    "min_version": "0.2.4"
   },
   "entry": "plugin.py",
   "config_ui": "ui.html",
@@ -17,8 +17,7 @@
       "default": 2026,
       "min": 2000,
       "max": 2100,
-      "step": 1,
-      "hint": "输入学年起始年，例如 2026 表示 2026-2027 学年"
+      "step": 1
     },
     {
       "key": "semester",
@@ -26,42 +25,12 @@
       "type": "choice",
       "default": "1",
       "choices": ["0", "1"],
-      "choice_labels": ["第一学期", "第二学期"],
-      "hint": "0 为第一学期，1 为第二学期"
+      "choice_labels": ["第一学期", "第二学期"]
     },
     {
-      "key": "specialty",
-      "label": "我的专业",
-      "type": "specialty",
-      "hint": "在自定义配置界面中选择专业并勾选课程;此项为所选专业的内部记录"
-    },
-    {
-      "key": "courses",
-      "label": "课程与班级",
-      "type": "course-table",
-      "hint": "课程代码 → 候选班级号列表"
-    },
-    {
-      "key": "course_order",
-      "label": "轮询顺序",
-      "type": "object",
-      "hint": "按课程代码与班级记录用户设置的轮询顺序"
-    },
-    {
-      "key": "poll_interval",
-      "label": "轮询间隔(秒)",
-      "type": "number",
-      "default": 3,
-      "min": 2,
-      "max": 60
-    },
-    {
-      "key": "headless",
-      "label": "无头模式",
-      "type": "bool",
-      "default": false
+      "key": "selections",
+      "label": "账号选课",
+      "type": "object"
     }
   ]
 }
-
-

@@ -32,6 +32,12 @@ installer does not grant any rights to Microsoft's trademarks or binaries.
 - Edge WebDriver: <https://developer.microsoft.com/microsoft-edge/tools/webdriver/>
 - Microsoft software license terms apply.
 
+## jiaowu-sdk
+
+`plugins/course-grab/jiaowu_sdk` contains key code migrated from the
+`jiaowu-sdk` project for the academic affairs system API. It is released under
+the UNLICENSE (public domain dedication).
+
 ## Python Packages
 
 The bundled Python environment includes open-source packages, including:

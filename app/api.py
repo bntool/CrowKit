@@ -417,29 +417,6 @@ def get_system_info():
     }
 
 
-@api_router.get("/system/specialty-catalog")
-def get_specialty_catalog():
-    root = Path(__file__).resolve().parents[1]
-    candidates = []
-    try:
-        plugin = pm.get_plugin(_GRAB_ID)
-        candidates.append(Path(plugin["dir"]) / "catalog.json")
-    except PluginError:
-        pass
-    candidates.extend([
-        Path(PLUGIN_SDK_DIR).parent / "plugins" / _GRAB_ID / "catalog.json",
-        root / "plugins" / _GRAB_ID / "catalog.json",
-    ])
-    for path in candidates:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict) and isinstance(data.get("levels"), list):
-            return data
-    raise HTTPException(404, "抢课插件内置专业目录不可用")
-
-
 @api_router.get("/system/app-update")
 def get_app_update():
     return app_updater.snapshot()
@@ -890,9 +867,9 @@ def start_plugin(plugin_id: str, body: dict | None = None):
         raise HTTPException(409, "请先在账号管理中添加并选择账号")
     if plugin_id == _CAMPUS_AUTH_ID and not effective.get("password"):
         raise HTTPException(409, "所选账号未配置校园网密码")
-    if plugin_id in {_BDATA_ID, _GRAB_ID} and not effective.get("password"):
+    if plugin_id in {_BDATA_ID} and not effective.get("password"):
         raise HTTPException(409, "所选账号未配置统一身份认证密码")
-    if plugin_id in {_BDATA_ID, _GRAB_ID}:
+    if plugin_id in {_BDATA_ID}:
         try:
             ensure_edge_driver(log=print)
         except RuntimeError as exc:
@@ -1147,32 +1124,30 @@ def plugin_logs(plugin_id: str, limit: int = 200):
     return {"events": get_bus().recent(plugin_id, limit)}
 
 
-# ---------------- 专业目录 / 课程列表(course-grab) ----------------
+# ---------------- 课程列表 / 收藏同步(course-grab) ----------------
 
 _GRAB_ID = "course-grab"
-_TASK_CATALOG = "catalog"     # 抓取全部专业目录
-_TASK_COURSES = "courses"     # 抓取指定专业的课程列表
+_GRAB_TASK_ID = "course-grab-task"
+_TASK_COURSES = "courses"
+_TASK_SYNC = "sync"
 
 
 def _grab_task_running() -> bool:
-    """同一时刻只允许一个抓取任务: 目录抓取与课程抓取、插件正常运行互斥。
-
-    Runner 按 plugin_id 管理子进程, 复用 course-grab 的运行槽位天然保证互斥。
-    """
-    return runner.is_running(_GRAB_ID)
+    return runner.is_running(_GRAB_TASK_ID)
 
 
-def _start_grab_task(task: str, extra: dict) -> None:
+def _start_grab_task(task: str, extra: dict, account_id: str = "") -> str:
     try:
         plugin = pm.get_plugin(_GRAB_ID)
     except PluginError as e:
         raise HTTPException(404, str(e)) from e
     if _grab_task_running():
-        raise HTTPException(409, "抓取任务已在运行")
+        raise HTTPException(409, "后台任务正在运行")
     cfg = PluginConfigStore(_GRAB_ID).get()
-    effective = _effective_plugin_config(plugin, cfg)
+    effective = _effective_plugin_config(
+        plugin, cfg, account_id or account_selections.get(_GRAB_ID))
     if not effective.get("username") or not effective.get("password"):
-        raise HTTPException(400, "请先在账号管理中配置并选择统一身份认证账号")
+        raise HTTPException(400, "请先选择已配置统一身份认证密码的账号")
     effective["task"] = task
     effective.update(extra)
     data_dir = pm.plugin_data_dir(_GRAB_ID)
@@ -1182,44 +1157,70 @@ def _start_grab_task(task: str, extra: dict) -> None:
         raise HTTPException(400, "插件入口文件不在插件目录内")
     env_extra = {"PYTHONPATH": str(PLUGIN_SDK_DIR)}
     try:
-        runner.start(_GRAB_ID, entry, effective, data_dir, env_extra=env_extra)
+        runner.start(
+            _GRAB_TASK_ID, entry, effective, data_dir, env_extra=env_extra)
     except RuntimeError as e:
         raise HTTPException(409, str(e)) from e
+    snapshot = runner.snapshot().get(_GRAB_TASK_ID, {})
+    return str(snapshot.get("run_id") or "")
 
 
-@api_router.get("/plugins/{plugin_id}/majors")
-def get_majors(plugin_id: str):
-    if plugin_id != _GRAB_ID:
-        raise HTTPException(404, f"插件不存在: {plugin_id}")
-    catalog = course_cache.load_catalog()
-    if catalog is None:
-        raise HTTPException(404, "专业目录尚未抓取, 请先点击「抓取专业目录」")
-    return catalog
+def _wait_grab_task(run_id: str, timeout: float = 120.0) -> dict | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for event in reversed(get_bus().recent(_GRAB_TASK_ID, 800)):
+            if (
+                event.get("type") == "plugin_status"
+                and event.get("run_id") == run_id
+                and event.get("status") in ("exited", "crashed", "stopped")
+            ):
+                return event
+        time.sleep(0.2)
+    return None
 
 
-@api_router.post("/plugins/{plugin_id}/majors/refresh")
-def refresh_majors(plugin_id: str):
-    if plugin_id != _GRAB_ID:
-        raise HTTPException(404, f"插件不存在: {plugin_id}")
-    _start_grab_task(_TASK_CATALOG, {})
-    return {"ok": True}
+def _grab_task_result(event: dict | None) -> dict:
+    if event is None:
+        raise HTTPException(504, "后台任务超时")
+    if event.get("status") == "exited" and event.get("exit_code") == 0:
+        return {"ok": True}
+    message = str(
+        event.get("user_message")
+        or event.get("error_message")
+        or "后台任务失败"
+    )
+    raise HTTPException(500, message)
+
+
+def _run_grab_task(
+    task: str, extra: dict, account_id: str, timeout: float
+) -> dict:
+    run_id = _start_grab_task(task, extra, account_id)
+    return _grab_task_result(_wait_grab_task(run_id, timeout))
+
+
+def _grab_account_id(account_id: str = "") -> str:
+    value = str(
+        account_id or account_selections.get(_GRAB_ID) or "").strip()
+    if not value:
+        raise HTTPException(400, "请先选择账号")
+    return value
 
 
 @api_router.get("/plugins/{plugin_id}/major-courses")
 def get_major_courses(
     plugin_id: str,
-    level: str = "",
-    grade: str = "",
-    dept: str = "",
-    major: str = "",
+    account_id: str = "",
+    academic_year: str = "",
+    semester: str = "",
 ):
     if plugin_id != _GRAB_ID:
         raise HTTPException(404, f"插件不存在: {plugin_id}")
-    if not (level and grade and dept and major):
-        raise HTTPException(400, "缺少专业参数")
-    data = course_cache.load_courses(level, grade, dept, major)
+    account_id = _grab_account_id(account_id)
+    data = course_cache.load_account_courses(
+        account_id, academic_year, semester)
     if data is None:
-        raise HTTPException(404, "该专业课程列表尚未缓存, 请先点击「获取该专业课程列表」")
+        raise HTTPException(404, "课程列表尚未缓存")
     return data
 
 
@@ -1227,24 +1228,40 @@ def get_major_courses(
 def refresh_major_courses(plugin_id: str, body: dict):
     if plugin_id != _GRAB_ID:
         raise HTTPException(404, f"插件不存在: {plugin_id}")
-    # 新版配置界面发送 {"specialty": {...}}; 保留顶层旧格式兼容。
-    sel = body.get("specialty", body) if isinstance(body, dict) else None
-    if not isinstance(sel, dict):
-        raise HTTPException(400, "专业参数格式错误")
+    body = body if isinstance(body, dict) else {}
+    account_id = _grab_account_id(str(body.get("account_id") or ""))
+    return _run_grab_task(
+        _TASK_COURSES,
+        {
+            "academic_year": body.get("academic_year") or "2026",
+            "semester": body.get("semester") or "1",
+        },
+        account_id,
+        240,
+    )
 
-    def _norm(v) -> str:
-        # 兼容 {"v": 值, "t": 文本} 与纯字符串两种形态
-        if isinstance(v, dict):
-            v = v.get("v", "")
-        return str(v or "").strip()
 
-    keys = ("level", "grade", "dept", "major")
-    sel = {k: _norm(sel.get(k)) for k in keys}
-    missing = [k for k in keys if not sel[k]]
-    if missing:
-        raise HTTPException(400, "请先选择培养层次、年级、院(系)/部与专业")
-    _start_grab_task(_TASK_COURSES, {"specialty": sel})
-    return {"ok": True}
+@api_router.post("/plugins/{plugin_id}/favorites/sync")
+def sync_grab_favorites(plugin_id: str, body: dict):
+    if plugin_id != _GRAB_ID:
+        raise HTTPException(404, f"插件不存在: {plugin_id}")
+    body = body if isinstance(body, dict) else {}
+    account_id = _grab_account_id(str(body.get("account_id") or ""))
+    courses = body.get("courses")
+    course_order = body.get("course_order")
+    if not isinstance(courses, dict) or not isinstance(course_order, list):
+        raise HTTPException(400, "选课列表格式错误")
+    return _run_grab_task(
+        _TASK_SYNC,
+        {
+            "academic_year": body.get("academic_year") or "2026",
+            "semester": body.get("semester") or "1",
+            "courses": courses,
+            "course_order": course_order,
+        },
+        account_id,
+        120,
+    )
 
 
 # ---------------- 全局配置 ----------------
